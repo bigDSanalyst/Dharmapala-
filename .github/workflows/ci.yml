@@ -24,6 +24,11 @@ jobs:
       # Mathlib, so one `lean` call checks every theorem in the file.
       - name: BoundedDebt proofs
         run: lean lean/BoundedDebt.lean
+      # `lean` accepts a theorem proved by sorry (a warning) or from an axiom the
+      # file declares (in silence). The audit refuses both, and native_decide:
+      # every constant may rest on propext, Classical.choice and Quot.sound only.
+      - name: BoundedDebt axioms
+        run: python3 lean_audit.py lean/BoundedDebt.lean
       - run: pip install -r requirements.txt pytest
       # The jail needs unprivileged user namespaces. Ubuntu 24.04 restricts them
       # through AppArmor, and bwrap then fails with "loopback: Failed RTM_NEWADDR:

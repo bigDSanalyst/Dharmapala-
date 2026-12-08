@@ -687,6 +687,13 @@ This needs a decision first (§8, item 1).
   `tests/test_cosigner_process.py::test_the_gate_holds_no_key_material`.
 
 **Phase 4: the BoundedDebt guard in P0**, after decision 1, with the absorbing `Mode` latch of §5.
+- *Done ahead of it:* `lean_audit.py`, in CI after `lean lean/BoundedDebt.lean`. That `lean` run
+  exits 0 on a theorem proved by `sorry`, which it only warns about, and on one proved from an axiom
+  the file declares, which it accepts in silence (verified with 4.14.0). The audit compiles the file,
+  then lists every constant it declares with the axioms each rests on. It refuses any axiom but
+  `propext`, `Classical.choice` and `Quot.sound`, so `sorry` and `native_decide` are refused, and it
+  refuses any axiom the file declares. At this commit the file's 155 theorems rest on those three
+  only (`tests/test_lean_audit.py`).
 
 ## 8. Open decisions
 

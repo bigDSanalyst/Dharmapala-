@@ -416,3 +416,13 @@ ledger: keys read from the file itself show only that the file agrees with
 itself. A ledger signed with HMAC cannot be checked outside the process that
 holds the key.
 
+
+## Checking the proofs
+
+    lean lean/BoundedDebt.lean
+    python3 lean_audit.py lean/BoundedDebt.lean
+
+`lean` alone exits 0 on a theorem proved by `sorry`, or from an axiom the file
+declares. The audit refuses both, and `native_decide`: every constant the file
+declares must rest on Lean's own axioms only (`propext`, `Classical.choice`,
+`Quot.sound`). CI runs both.

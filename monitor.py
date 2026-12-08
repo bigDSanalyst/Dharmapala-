@@ -85,6 +85,12 @@ REPORTED = ("vow", "guard")          # what the gate may report; the rest are th
 Q_MAX = 1000
 Q_FIELD = 4096
 Q_REASON = 128
+Q_BLOB = 1 << 20            # the largest staged file or trace a record keeps
+Q_BLOBS = 64 << 20          # all a session's stream keeps of them
+Q_PIVOTS = 16               # the earlier records a record links to, the latest of them
+# Version 2 records fill artifacts, kernel_telemetry and pivot_chain; version 1
+# (slice 4a) left them empty, and a stream written then still checks.
+Q_V = 2
 
 def _clip(text, n):
     data = text.encode("utf-8")
@@ -98,11 +104,30 @@ def _within(a, b):
 class QuarantineError(ValueError):
     """The quarantine directory cannot be the session's: it overlaps the workdir."""
 
+def _staged(op, args):
+    """What a file_write would have written, as [(relpath, bytes)]: the
+    record's artifacts. Taken from the call's arguments, never read from
+    what it names."""
+    if op == "file_write" and isinstance(args.get("path"), str) and isinstance(args.get("content"), str):
+        return [(args["path"], args["content"].encode("utf-8"))]
+    return []
+
+def _hashes(rec):
+    """The hashes a record shares with others: its call's, its artifacts', its trace's."""
+    tele = rec.get("kernel_telemetry") or {}
+    return [(rec.get("trigger") or {}).get("call_sha256")] + [a.get("sha256") for a in rec.get("artifacts") or []] \
+        + ([tele["trace_sha256"]] if tele.get("trace_sha256") else [])
+
+def _pivots(seen, hashes):
+    return sorted({i for h in hashes for i in seen.get(h, ())})[-Q_PIVOTS:]
+
 class Quarantine:
     def __init__(self, session, sign, folder=None):
         self.session, self._sign = session, sign
         self.records, self.dropped, self.mode = [], 0, "live"
         self.checkpoint = None
+        self.kept = 0                     # bytes of staged files and traces kept
+        self._seen = {}                   # a hash -> the records carrying it (pivot_chain)
         self.dir = None
         if folder is not None:
             self.dir = os.path.join(folder, session)
@@ -114,26 +139,51 @@ class Quarantine:
               "terminal_mode": self.mode, "dropped": self.dropped}
         self.checkpoint = dict(cp, signature=self._sign(cp))
         if self.dir is not None: self._write(rec)
-    def add(self, layer, reason, call_json, context_sha256="", record_index=None):
+    def add(self, layer, reason, call_json, context_sha256="", record_index=None, artifacts=(), trace=None):
         """Append a refusal. (record, checkpoint); the record is None once
-        the stream is full, and the refusal is only counted."""
+        the stream is full, and the refusal is only counted.
+        artifacts: [(relpath, bytes)] the call would have written; trace: the
+        raw trace of its run, as bytes. Each is hashed, and kept beside the
+        stream while it fits the caps; none is parsed."""
         if layer not in LAYERS: raise ValueError(f"no layer {layer!r}")
         rec = None
         if len(self.records) >= Q_MAX:
             self.dropped += 1
         else:
-            rec = {"v": 1, "session": self.session, "q_index": len(self.records), "prev_q_hash": self.head(),
+            q = len(self.records)
+            arts = []
+            for relpath, data in artifacts:
+                h = hashlib.sha256(data).hexdigest()
+                arts.append({"relpath": _clip(relpath, Q_FIELD), "size": len(data), "sha256": h,
+                             "blob_ref": self._keep(f"blobs/{h}", data)})
+            tele = {"trace_sha256": None, "trace_ref": None, "strace_seccomp_bpf": False}
+            if trace is not None:
+                tele.update(trace_sha256=hashlib.sha256(trace).hexdigest(), trace_ref=self._keep(f"traces/{q}.json", trace))
+            rec = {"v": Q_V, "session": self.session, "q_index": q, "prev_q_hash": self.head(),
                    "time": _now(), "terminal_mode": self.mode,
                    "trigger": {"layer": layer, "reason": _clip(reason, Q_REASON),
                                "call_json": _clip(call_json, Q_FIELD),
                                "call_sha256": hashlib.sha256(call_json.encode("utf-8")).hexdigest(),
                                "context_sha256": context_sha256, "record_index": record_index},
-                   "artifacts": [],
-                   "kernel_telemetry": {"trace_sha256": None, "trace_ref": None, "strace_seccomp_bpf": False},
-                   "pivot_chain": []}
+                   "artifacts": arts, "kernel_telemetry": tele, "pivot_chain": []}
+            rec["pivot_chain"] = _pivots(self._seen, _hashes(rec))      # earlier records sharing a hash with it
+            for h in _hashes(rec): self._seen.setdefault(h, []).append(q)
             self.records.append(rec)
         self._seal(rec)
         return rec, self.checkpoint
+    def _keep(self, rel, data):
+        """Write `data` at `rel` beside the stream, once. Its ref, or None
+        with no directory, or past the caps."""
+        if self.dir is None or len(data) > Q_BLOB: return None
+        path = os.path.join(self.dir, rel)
+        if os.path.exists(path): return rel                     # a blob kept already, under its hash
+        if self.kept + len(data) > Q_BLOBS: return None
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path + ".part", "wb") as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.replace(path + ".part", path)
+        self.kept += len(data)
+        return rel
     def _write(self, rec):
         if rec is not None:
             with open(os.path.join(self.dir, "records.jsonl"), "a") as f:
@@ -174,6 +224,7 @@ class Monitor:
         self.last_block = None            # the session block of the last run
         self.quarantine = Quarantine(self.session, self._sign, quarantine)
         self.quarantined = None           # (record, checkpoint) of the last call's refusal
+        self.last_shell = None            # (call, raw trace) of the last shell call run, in any space
     @property
     def verifier(self):
         from signing import verifier_for
@@ -191,17 +242,37 @@ class Monitor:
              "args_sha256": sha(kwargs), "result_sha256": result_sha(result),
              "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         self.records.append(r)
+        if op == "shell": self.ran_shell(kwargs, result)
         # A file call cw_vfs refused: a missing file, a ../ path and a path
         # outside the workdir all come back as these (decision 5).
         if op in ("file_read", "file_write") and isinstance(result, dict) and result.get("ok") is False:
             self.quarantined = self.quarantine.add("cw_vfs", result.get("code") or "error",
-                                                   canon({"op": op, "args": kwargs}), record_index=r["index"])
+                                                   canon({"op": op, "args": kwargs}), record_index=r["index"],
+                                                   artifacts=_staged(op, kwargs))
         return r
+
+    def ran_shell(self, kwargs, result):
+        """Remember the last shell call run, in any space, with its raw trace
+        unread: a refusal reported for that very call keeps the trace
+        (kernel_telemetry). The critic's rehearsal of a call it refuses runs
+        last, and so does a real run the guard withholds."""
+        trace = result.get("trace") if isinstance(result, dict) else None
+        self.last_shell = (canon({"op": "shell", "args": kwargs}), canon(trace).encode()) \
+            if isinstance(trace, dict) else None
 
     def report_refusal(self, layer, reason, call, context=""):
         """A refusal the gate decided (a Vow or guard refusal), into the stream."""
         if layer not in REPORTED: raise ValueError(f"the gate does not report {layer!r} refusals")
-        return self.quarantine.add(layer, reason, call, context)
+        artifacts, trace = [], None
+        try: named = json.loads(call)
+        except ValueError: named = None
+        # Enriched only from a call in the gate's own form: {"op", "args"}, canonical.
+        if isinstance(named, dict) and set(named) == {"op", "args"} and isinstance(named["args"], dict) \
+                and canon(named) == call:
+            artifacts = _staged(named["op"], named["args"])
+            if named["op"] == "shell" and self.last_shell is not None and self.last_shell[0] == call:
+                trace = self.last_shell[1]
+        return self.quarantine.add(layer, reason, call, context, artifacts=artifacts, trace=trace)
     @property
     def quarantine_records(self): return self.quarantine.records
     @property
@@ -233,21 +304,49 @@ def _checkpoint_ok(verifier, cp, session):
     body = {k: cp.get(k) for k in ("session", "index", "head")}
     return body["session"] == session and _verify(verifier, body, cp.get("signature"))
 
-def check_quarantine(records, checkpoint, verifier, session):
+def check_quarantine(records, checkpoint, verifier, session, folder=None):
     """Raise SessionError unless `records` are a session's whole quarantine
     stream: chained from the first, in order, and ending at `checkpoint`,
-    which `verifier` (the session's monitor) signed."""
-    prev = GENESIS
+    which `verifier` (the session's monitor) signed. Each record's
+    pivot_chain must be the earlier records it shares a hash with. Given the
+    stream's `folder`, every staged file and trace a record says was kept
+    must be there, and hash to what the record says."""
+    prev, seen = GENESIS, {}
     for i, r in enumerate(records):
         if not isinstance(r, dict) or r.get("q_index") != i or r.get("prev_q_hash") != prev \
                 or r.get("session") != session or (r.get("trigger") or {}).get("layer") not in LAYERS:
             raise SessionError(f"quarantine record {i} is not the next one of this session's")
+        if r.get("v") == 1:                      # slice 4a's: nothing kept, nothing linked
+            if r.get("artifacts") != [] or r.get("pivot_chain") != [] or (r.get("kernel_telemetry") or {}) != \
+                    {"trace_sha256": None, "trace_ref": None, "strace_seccomp_bpf": False}:
+                raise SessionError(f"quarantine record {i} is a version 1 record with fields only version 2 fills")
+        elif r.get("v") == Q_V:
+            if r.get("pivot_chain") != _pivots(seen, _hashes(r)):
+                raise SessionError(f"quarantine record {i}'s pivot chain is not the earlier records it shares a hash with")
+            for h in _hashes(r): seen.setdefault(h, []).append(i)
+            if folder is not None: _check_kept(r, folder)
+        else:
+            raise SessionError(f"quarantine record {i} has no version this checks")
         prev = sha(r)
     body = {k: checkpoint.get(k) for k in ("session", "q_index", "head", "terminal_mode", "dropped")} \
         if isinstance(checkpoint, dict) else None
     if body is None or body["session"] != session or body["q_index"] != len(records) - 1 \
             or body["head"] != prev or not _verify(verifier, body, checkpoint.get("signature")):
         raise SessionError("the quarantine checkpoint does not sign these records")
+
+def _check_kept(r, folder):
+    """The staged files and trace record `r` says were kept, under `folder`."""
+    i, tele = r["q_index"], r.get("kernel_telemetry") or {}
+    kept = [(a.get("blob_ref"), f"blobs/{a.get('sha256')}", a.get("sha256"), a.get("size")) for a in r.get("artifacts") or []]
+    kept.append((tele.get("trace_ref"), f"traces/{i}.json", tele.get("trace_sha256"), None))
+    for ref, where, digest, size in kept:
+        if ref is None: continue                                 # not kept: no directory, or past the caps
+        if ref != where: raise SessionError(f"quarantine record {i} keeps {ref!r}, not {where!r}")
+        try:
+            with open(os.path.join(folder, ref), "rb") as f: data = f.read()
+        except OSError: raise SessionError(f"quarantine record {i}: {ref} is not there") from None
+        if hashlib.sha256(data).hexdigest() != digest or (size is not None and len(data) != size):
+            raise SessionError(f"quarantine record {i}: {ref} is not what the record hashed")
 
 def check_block(block, verifier, workdir=None, calls=None, policy_hash=None):
     """Raise SessionError unless `block` holds: the header and both checkpoints
@@ -538,6 +637,7 @@ def serve(fd, workdir, policy_hash, vow_hash, quarantine=""):
                     kwargs = {k: v for k, v in args.items() if k != "space"}
                     mon.quarantined = None
                     reply["result"] = dispatch(sb, op, kwargs)       # the fixed tool table (F4)
+                    if op == "shell" and named != "real": mon.ran_shell(kwargs, reply["result"])   # a rehearsal
                     reply["record"] = mon.records[-1] if named == "real" else None
                     if mon.quarantined is not None:                  # a call it ran and refused
                         reply["quarantine"] = dict(zip(("record", "checkpoint"), mon.quarantined))

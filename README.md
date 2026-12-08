@@ -157,7 +157,10 @@ refused, and every call the agent's critic or guard refused. The monitor
 writes it and signs it, next to the ledger (`LEDGER.quarantine/SESSION/`) or
 under `--quarantine DIR`, and the agent's process, once confined, cannot
 write there. `verify.py check` checks it against the monitor's key, with
-`--quarantine` as above.
+`--quarantine` as above. Beside each refusal the monitor keeps what a refused
+write would have written and the raw trace of a refused shell call's run,
+each under its hash, and links each refusal to the earlier ones that share a
+hash with it.
 
 A request from the agent's process that is not exactly a known operation,
 or a failure of the monitor's own, captures the monitor for good. It closes

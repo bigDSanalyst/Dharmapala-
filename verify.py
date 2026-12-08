@@ -84,7 +84,7 @@ def check_quarantine(folder, verifier):
     for d in sessions:
         try:
             records, checkpoint = monitor.load_quarantine(d)
-            monitor.check_quarantine(records, checkpoint, verifier, d.name)
+            monitor.check_quarantine(records, checkpoint, verifier, d.name, folder=d)
         except (OSError, ValueError) as e:            # SessionError and bad JSON among them
             problems.append(f"{d.name}: {e}")
     return problems

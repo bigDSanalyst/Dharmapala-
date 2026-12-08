@@ -509,7 +509,8 @@ P0 records refused tool calls and tripwire events to a separate, append-only qua
     context hash or none. Anything else is a protocol violation.
 - **What is kept:** each record is the schema above, with `call_sha256` and `record_index` added to
   the trigger. `call_json` is kept up to 4096 bytes, and `call_sha256` is over all of it.
-  `artifacts`, `kernel_telemetry` and `pivot_chain` are empty for now: nothing fills them yet.
+  `artifacts`, `kernel_telemetry` and `pivot_chain` were left empty in slice 4a. They are filled now
+  (below).
 - **Caps:** past 1000 records a session's further refusals are only counted, as `dropped`.
 - **Signed:** at every append P0 signs a checkpoint over `(session, q_index, head, terminal_mode,
   dropped)`. `monitor.check_quarantine` checks a stream against it and the monitor's key: chained
@@ -524,6 +525,34 @@ P0 records refused tool calls and tripwire events to a separate, append-only qua
 - **The session stays live:** a refusal is recorded, and the next call runs. Only the latch (slice 4b,
   below) ends it.
 - **Not yet:** refused syscalls are in the raw trace and in each run's events, not in the stream.
+
+*As built (the stream's other fields):* P0 fills them, and parses none of what it keeps.
+- **`artifacts`:** what a refused `file_write` would have written, taken from the call's arguments
+  (never read from the path it names). It is kept once under its hash, as `blobs/<sha256>`, with its
+  path, size and hash in the record. Refused `file_read`, `shell` and `http_get` calls stage nothing.
+- **`kernel_telemetry`:** the raw trace of a refused shell call's last run in P0, kept as
+  `traces/<q_index>.json`: the trace of each process, as canonical JSON. For a call the critic
+  refused, that run is its rehearsal; for a run the guard withheld, the real run.
+  - P0 remembers only its last shell run, in any space, and keeps its trace only for a report about
+    exactly that call.
+  - `strace_seccomp_bpf` is `false`: strace runs without it (`tests/test_refused_calls.py`), so the
+    calls the filter refused are in the trace. That is where they are in the stream.
+- **`pivot_chain`:** the earlier records that share a hash with this one: the same call, the same
+  staged bytes, or the same trace. That is at most the latest 16, and P0 works them out from the
+  hashes alone.
+- **How the gate's reports are read:** P0 takes the arguments from a call the gate reports only when
+  it is in the gate's own form: canonical JSON of exactly an `op` and its `args`. Any other is kept
+  hashed and clipped, as before, with nothing taken from it.
+- **Caps:** a staged file or trace over 1 MiB, or past 64 MiB for the session, is hashed and not kept
+  (its `blob_ref` or `trace_ref` is `null`). A stream kept in memory keeps the hashes and nothing
+  else.
+- **Checked offline:** `monitor.check_quarantine` checks that each record's `pivot_chain` is exactly
+  the earlier records it shares a hash with. Given the stream's directory, as `verify.py check
+  --quarantine` gives it, every kept file must be where its record says, and hash to what it says.
+- **Version 2:** these records say `"v": 2`. Version 1 records (slice 4a) kept and linked nothing,
+  even for a repeated call, and a stream of them still checks.
+- **Not done here:** extraction, clustering and the pivot graph beyond these links. They are for an
+  unprivileged process reading the stream, as the section opens.
 
 #### P0 enforcement and tripwire invariants
 
